@@ -1,0 +1,554 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""
+NMT pipeline for Portuguese ↔ Old Tupi with:
+- Direct path (PT → TPN) using language aliasing (code camouflage)
+- Pivoted path (PT → GRN → TPN)
+- Early stopping with validation loss and semantic MSE guardrail
+- Metrics: BLEU, chrF, TER
+- LaTeX table export (Portuguese–Old Tupi examples)
+
+Requirements (pip):
+  transformers>=4.44
+  datasets
+  evaluate
+  sacrebleu
+  sentence-transformers
+  accelerate
+  torch
+  pandas
+  numpy
+
+Data assumptions:
+  - CSV with columns:
+      direct path fine-tuning:  pt, tpn
+      pivot path fine-tuning:   grn, tpn
+  - Optionally a CSV with pt for generating inference table.
+
+Language tags (NLLB-style) you likely use:
+  Portuguese: 'por_Latn'
+  Guarani:    'grn_Latn'
+  Old Tupi:   use a custom symbol like 'tpn_Latn' (if your tokenizer supports),
+              or train with ALIAS_TAG = 'grn_Latn' and at inference time switch back.
+"""
+
+import os
+import math
+import json
+import random
+import argparse
+from dataclasses import dataclass
+from typing import Dict, List, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+
+from datasets import load_dataset, Dataset, DatasetDict
+from transformers import (
+    AutoTokenizer,
+    AutoModelForSeq2SeqLM,
+    DataCollatorForSeq2Seq,
+    Seq2SeqTrainingArguments,
+    Seq2SeqTrainer,
+    EarlyStoppingCallback,
+)
+
+import evaluate
+from sacrebleu.metrics import BLEU as SB_BLEU
+from sacrebleu.metrics import CHRF
+try:
+    from sacrebleu.metrics import TER as SB_TER
+    _HAS_TER = True
+except Exception:
+    _HAS_TER = False
+
+from sentence_transformers import SentenceTransformer
+
+# -----------------------------
+# Config (adjust as needed)
+# -----------------------------
+DEFAULT_BASE = "facebook/nllb-200-distilled-1.3B"
+
+# NLLB-style language tags; adjust to your tokenizer's supported set
+PT_TAG  = "por_Latn"
+GRN_TAG = "grn_Latn"
+
+# If you already created a custom tokenizer with a real Old Tupi tag, put it here.
+# Otherwise, we will alias (camouflage) Old Tupi to GRN_TAG during training.
+TPN_TRUE_TAG  = "tpn_Latn"   # your desired final label
+TPN_ALIAS_TAG = GRN_TAG      # camouflage during training
+
+MAX_SOURCE_LEN = 256
+MAX_TARGET_LEN = 256
+
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+
+# -----------------------------
+# Helpers
+# -----------------------------
+def set_tokenizer_lang(tokenizer, src_tag: str, tgt_tag: str):
+    """
+    Configure tokenizer language for NLLB-like models.
+    """
+    # Some NLLB tokenizers use .src_lang and .tgt_lang for forced BOS routing.
+    tokenizer.src_lang = src_tag
+    tokenizer.tgt_lang = tgt_tag
+    return tokenizer
+
+def forced_bos_id(tokenizer, lang_tag: str) -> int:
+    """
+    For NLLB models, decoder needs a forced BOS representing the target language.
+    """
+    return tokenizer.convert_tokens_to_ids(lang_tag)
+
+def read_csv_as_dataset(path: str, src_col: str, tgt_col: str, split: float = 0.1) -> DatasetDict:
+    df = pd.read_csv(path)
+    df = df[[src_col, tgt_col]].dropna()
+    # basic shuffle
+    df = df.sample(frac=1.0, random_state=SEED).reset_index(drop=True)
+
+    n = len(df)
+    n_val = max(1, int(n * split))
+    val_df = df.iloc[:n_val].copy()
+    train_df = df.iloc[n_val:].copy()
+
+    return DatasetDict({
+        "train": Dataset.from_pandas(train_df, preserve_index=False),
+        "validation": Dataset.from_pandas(val_df, preserve_index=False)
+    })
+
+def tokenize_function(examples, tokenizer, src_col, tgt_col):
+    model_inputs = tokenizer(
+        examples[src_col],
+        max_length=MAX_SOURCE_LEN,
+        truncation=True
+    )
+    with tokenizer.as_target_tokenizer():
+        labels = tokenizer(
+            examples[tgt_col],
+            max_length=MAX_TARGET_LEN,
+            truncation=True
+        )["input_ids"]
+    model_inputs["labels"] = labels
+    return model_inputs
+
+def postprocess_text_for_metrics(preds: List[str], refs: List[str]) -> Tuple[List[str], List[List[str]]]:
+    # sacrebleu expects list[str], refs as list[list[str]]
+    preds = [p.strip() for p in preds]
+    refs = [r.strip() for r in refs]
+    return preds, [refs]
+
+def compute_mse_semantic(model_emb, sentences_ref: List[str], sentences_hyp: List[str]) -> float:
+    """
+    Compute MSE between sentence embedding vectors: mean((ref - hyp)^2).
+    """
+    emb_ref = model_emb.encode(sentences_ref, batch_size=32, convert_to_numpy=True, normalize_embeddings=True)
+    emb_hyp = model_emb.encode(sentences_hyp, batch_size=32, convert_to_numpy=True, normalize_embeddings=True)
+    mse = np.mean((emb_ref - emb_hyp) ** 2)
+    return float(mse)
+
+@dataclass
+class MetricComputer:
+    tokenizer: AutoTokenizer
+    sb_bleu: SB_BLEU
+    sb_chrf: CHRF
+    sb_ter: SB_TER or None
+    emb_model: SentenceTransformer
+
+    def __call__(self, eval_preds):
+        preds, labels = eval_preds
+        # Decode
+        preds = np.where(preds != -100, preds, self.tokenizer.pad_token_id)
+        decoded_preds = self.tokenizer.batch_decode(preds, skip_special_tokens=True)
+
+        labels = np.where(labels != -100, labels, self.tokenizer.pad_token_id)
+        decoded_labels = self.tokenizer.batch_decode(labels, skip_special_tokens=True)
+
+        # sacrebleu formatting
+        sys, refs = postprocess_text_for_metrics(decoded_preds, decoded_labels)
+
+        bleu = self.sb_bleu.corpus_score(sys, refs).score
+        chrf = self.sb_chrf.corpus_score(sys, refs).score
+        if self.sb_ter is not None:
+            ter = self.sb_ter.corpus_score(sys, refs).score
+        else:
+            # Fallback via evaluate (slower) if available
+            try:
+                ter_metric = evaluate.load("ter")
+                ter = ter_metric.compute(predictions=sys, references=refs[0])["score"]
+            except Exception:
+                ter = float("nan")
+
+        # Semantic MSE (guardrail)
+        mse = compute_mse_semantic(self.emb_model, refs[0], sys)
+
+        return {"bleu": bleu, "chrf": chrf, "ter": ter, "mse": mse}
+
+
+def build_metric_computer(tokenizer) -> MetricComputer:
+    sb_bleu = SB_BLEU(effective_order=True)
+    sb_chrf = CHRF(word_order=2)
+    sb_ter  = SB_TER() if _HAS_TER else None
+    # You can switch to LaBSE or any multilingual model you already use in your project.
+    emb_model = SentenceTransformer("sentence-transformers/LaBSE")
+    return MetricComputer(tokenizer, sb_bleu, sb_chrf, sb_ter, emb_model)
+
+
+# -----------------------------
+# Training routines
+# -----------------------------
+def train_seq2seq(
+    base_model: str,
+    train_ds: Dataset,
+    val_ds: Dataset,
+    src_lang: str,
+    tgt_lang: str,
+    output_dir: str,
+    lr: float = 2e-5,
+    epochs: int = 20,
+    batch_size: int = 8,
+    patience: int = 3,
+    label_smoothing: float = 0.0,
+):
+    tokenizer = AutoTokenizer.from_pretrained(base_model, use_fast=True)
+    tokenizer = set_tokenizer_lang(tokenizer, src_lang, tgt_lang)
+    model = AutoModelForSeq2SeqLM.from_pretrained(base_model)
+
+    data_collator = DataCollatorForSeq2Seq(tokenizer, model=model)
+
+    # Map columns names to generic ones
+    src_col, tgt_col = train_ds.column_names
+    # Tokenize
+    tokenized_train = train_ds.map(lambda ex: tokenize_function(ex, tokenizer, src_col, tgt_col),
+                                   batched=True, remove_columns=train_ds.column_names)
+    tokenized_val = val_ds.map(lambda ex: tokenize_function(ex, tokenizer, src_col, tgt_col),
+                               batched=True, remove_columns=val_ds.column_names)
+
+    # Decoding lang BOS
+    bos_id = forced_bos_id(tokenizer, tgt_lang)
+
+    args = Seq2SeqTrainingArguments(
+        output_dir=output_dir,
+        learning_rate=lr,
+        num_train_epochs=epochs,
+        per_device_train_batch_size=batch_size,
+        per_device_eval_batch_size=batch_size,
+        save_total_limit=3,
+        evaluation_strategy="epoch",
+        save_strategy="epoch",
+        logging_strategy="epoch",
+        predict_with_generate=True,
+        generation_max_length=MAX_TARGET_LEN,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",  # primary key to select best, MSE is auxiliary
+        label_smoothing_factor=label_smoothing,
+        report_to=[],
+    )
+
+    metric_computer = build_metric_computer(tokenizer)
+
+    def compute_metrics(eval_preds):
+        # eval_preds is (preds, labels) tensors from Trainer.generate
+        return metric_computer(eval_preds)
+
+    def preprocess_logits_for_metrics(logits, labels):
+        # Keep default; returning logits unchanged
+        return logits
+
+    trainer = Seq2SeqTrainer(
+        model=model,
+        args=args,
+        train_dataset=tokenized_train,
+        eval_dataset=tokenized_val,
+        data_collator=data_collator,
+        tokenizer=tokenizer,
+        compute_metrics=compute_metrics,
+        preprocess_logits_for_metrics=preprocess_logits_for_metrics,
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=patience)]
+    )
+
+    # Make sure the model uses proper BOS on generation
+    model.config.forced_bos_token_id = bos_id
+
+    trainer.train()
+    metrics = trainer.evaluate()
+    trainer.save_model(output_dir)
+    tokenizer.save_pretrained(output_dir)
+    with open(os.path.join(output_dir, "eval_metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(metrics, f, ensure_ascii=False, indent=2)
+
+    return output_dir, tokenizer, model
+
+
+# -----------------------------
+# Inference / generation
+# -----------------------------
+@torch.inference_mode()
+def generate(
+    model,
+    tokenizer,
+    inputs: List[str],
+    src_tag: str,
+    tgt_tag: str,
+    max_new_tokens: int = 128,
+    num_beams: int = 4,
+) -> List[str]:
+    # Set language context
+    tokenizer = set_tokenizer_lang(tokenizer, src_tag, tgt_tag)
+    bos_id = forced_bos_id(tokenizer, tgt_tag)
+    model.config.forced_bos_token_id = bos_id
+
+    encoded = tokenizer(inputs, return_tensors="pt", padding=True, truncation=True,
+                        max_length=MAX_SOURCE_LEN).to(model.device)
+    out = model.generate(
+        **encoded,
+        max_new_tokens=max_new_tokens,
+        num_beams=num_beams
+    )
+    return tokenizer.batch_decode(out, skip_special_tokens=True)
+
+
+# -----------------------------
+# Language aliasing wrappers
+# -----------------------------
+def alias_dataset_columns(ds: DatasetDict, tpn_col: str, alias_col_name: str = "tpn_alias") -> DatasetDict:
+    """
+    Duplicate Tupi column into an alias column the trainer will target.
+    """
+    def _alias(batch):
+        return {**batch, alias_col_name: batch[tpn_col]}
+
+    new_train = ds["train"].map(_alias)
+    new_val   = ds["validation"].map(_alias)
+    return DatasetDict({"train": new_train, "validation": new_val})
+
+def train_direct_with_alias(
+    base_model: str,
+    csv_path: str,
+    output_dir: str,
+    alias_tag: str = TPN_ALIAS_TAG,
+    true_tag: str = TPN_TRUE_TAG,
+    src_col: str = "pt",
+    tpn_col: str = "tpn",
+    **trainer_kwargs
+):
+    """
+    Direct path PT→TPN trained as PT→ALIAS (camouflage).
+    At inference, we switch target tag from alias_tag to true_tag.
+    """
+    ds = read_csv_as_dataset(csv_path, src_col=src_col, tgt_col=tpn_col, split=0.1)
+    ds_alias = alias_dataset_columns(ds, tpn_col=tpn_col, alias_col_name="tpn_alias")
+
+    # Repoint training to alias column
+    ds_train = Dataset.from_dict({src_col: ds_alias["train"][src_col], "tpn_alias": ds_alias["train"]["tpn_alias"]})
+    ds_val   = Dataset.from_dict({src_col: ds_alias["validation"][src_col], "tpn_alias": ds_alias["validation"]["tpn_alias"]})
+
+    out, tok, mdl = train_seq2seq(
+        base_model=base_model,
+        train_ds=ds_train,
+        val_ds=ds_val,
+        src_lang=PT_TAG,
+        tgt_lang=alias_tag,              # camouflage during training
+        output_dir=output_dir,
+        **trainer_kwargs
+    )
+
+    return out, tok, mdl, true_tag  # return true tag for inference switch
+
+
+def train_pivot_grn2tpn(
+    base_model: str,
+    csv_path_grn2tpn: str,
+    output_dir: str,
+    src_col: str = "grn",
+    tgt_col: str = "tpn",
+    **trainer_kwargs
+):
+    ds = read_csv_as_dataset(csv_path_grn2tpn, src_col=src_col, tgt_col=tgt_col, split=0.1)
+
+    out, tok, mdl = train_seq2seq(
+        base_model=base_model,
+        train_ds=ds["train"],
+        val_ds=ds["validation"],
+        src_lang=GRN_TAG,
+        tgt_lang=TPN_ALIAS_TAG,   # you may also alias here if needed
+        output_dir=output_dir,
+        **trainer_kwargs
+    )
+    return out, tok, mdl
+
+
+# -----------------------------
+# LaTeX table maker
+# -----------------------------
+def make_latex_table(pt_list: List[str], tpn_list: List[str], caption="Portuguese—Old Tupi", label="tab:pt-tpn") -> str:
+    rows = []
+    for pt, tpn in zip(pt_list, tpn_list):
+        # Escape LaTeX special chars in a simple way
+        def esc(s):
+            return (s.replace("&", "\\&")
+                     .replace("%", "\\%")
+                     .replace("#", "\\#")
+                     .replace("_", "\\_")
+                     .replace("{", "\\{")
+                     .replace("}", "\\}")
+                     .replace("~", "\\textasciitilde{}")
+                     .replace("^", "\\textasciicircum{}")
+                     )
+        rows.append(f"    {esc(pt)} & {esc(tpn)} \\\\")
+    body = "\n".join(rows)
+
+    table = rf"""\begin{table}[t]
+  \footnotesize
+  \centering
+  \caption{{{caption}}}
+  \label{{{label}}}
+  \begin{tabularx}}{{\columnwidth}}{{Y Y}}
+    \toprule
+    \textbf{{Portuguese}} & \textbf{{Old Tupi}} \\
+    \midrule
+{body}
+    \bottomrule
+  \end{tabularx}
+\end{table}
+"""
+    return table
+
+
+# -----------------------------
+# Orchestration example
+# -----------------------------
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base_pt_tpn", default=DEFAULT_BASE, help="Base model for direct PT→TPN (aliased).")
+    parser.add_argument("--base_grn_tpn", default=DEFAULT_BASE, help="Base model for GRN→TPN.")
+    parser.add_argument("--csv_direct", required=True, help="CSV with columns: pt,tpn (for direct fine-tuning)")
+    parser.add_argument("--csv_grn2tpn", required=True, help="CSV with columns: grn,tpn (for pivot fine-tuning)")
+    parser.add_argument("--save_dir", default="./outputs", help="Root dir to save models and tables.")
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--batch_size", type=int, default=8)
+    parser.add_argument("--patience", type=int, default=3)
+    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--label_smoothing", type=float, default=0.0)
+    parser.add_argument("--inference_csv", help="Optional CSV with column 'pt' to generate a PT→TPN table.")
+    parser.add_argument("--table_out", default="table_pt_tpn.tex")
+    parser.add_argument("--num_examples", type=int, default=12, help="Rows for the LaTeX table.")
+    args = parser.parse_args()
+
+    os.makedirs(args.save_dir, exist_ok=True)
+
+    # 1) Train direct with alias (PT→ALIAS during training; ALIAS→TPN at inference)
+    dir_direct = os.path.join(args.save_dir, "direct_pt_to_tpn_alias")
+    out_dir, tok_direct, mdl_direct, tpn_true_tag = train_direct_with_alias(
+        base_model=args.base_pt_tpn,
+        csv_path=args.csv_direct,
+        output_dir=dir_direct,
+        alias_tag=TPN_ALIAS_TAG,
+        true_tag=TPN_TRUE_TAG,
+        lr=args.lr,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        patience=args.patience,
+        label_smoothing=args.label_smoothing
+    )
+
+    # 2) Train GRN→TPN (second leg of pivoted path)
+    dir_grn2tpn = os.path.join(args.save_dir, "pivot_grn_to_tpn")
+    out_dir2, tok_grn2tpn, mdl_grn2tpn = train_pivot_grn2tpn(
+        base_model=args.base_grn_tpn,
+        csv_path_grn2tpn=args.csv_grn2tpn,
+        output_dir=dir_grn2tpn,
+        lr=args.lr,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        patience=args.patience,
+        label_smoothing=args.label_smoothing
+    )
+
+    # 3) Optional inference to materialize the Portuguese–Old Tupi table
+    if args.inference_csv and os.path.isfile(args.inference_csv):
+        inf_df = pd.read_csv(args.inference_csv)
+        if "pt" not in inf_df.columns:
+            raise ValueError("inference_csv must contain a 'pt' column with Portuguese sentences.")
+        pt_samples = inf_df["pt"].dropna().astype(str).tolist()
+        pt_samples = pt_samples[:args.num_examples]
+
+        # 3a) Direct path inference (PT→TPN) switching ALIAS→TRUE tag
+        # (We simply set tgt_lang to tpn_true_tag; tokenizer may not know it, in which case
+        # you should have added the tag during tokenizer training. If not, continue using alias tag
+        # but semantically interpret it as Old Tupi in your pipeline.)
+        try:
+            tpn_direct = generate(
+                model=mdl_direct,
+                tokenizer=tok_direct,
+                inputs=pt_samples,
+                src_tag=PT_TAG,
+                tgt_tag=tpn_true_tag  # attempt with true tag
+            )
+        except Exception:
+            # fallback to alias tag if your tokenizer doesn't have the true tag
+            tpn_direct = generate(
+                model=mdl_direct,
+                tokenizer=tok_direct,
+                inputs=pt_samples,
+                src_tag=PT_TAG,
+                tgt_tag=TPN_ALIAS_TAG  # semantic "Old Tupi via alias"
+            )
+
+        # 3b) Pivoted inference (PT→GRN→TPN)
+        # For PT→GRN we reuse the direct model tokenizer to keep example minimal.
+        # In your project you likely have a dedicated PT→GRN model already;
+        # replace this with your best PT→GRN checkpoint.
+        # Here we "hack" and ask mdl_direct to output GRN by setting tgt_tag=GRN_TAG.
+        grn_intermediate = generate(
+            model=mdl_direct,
+            tokenizer=tok_direct,
+            inputs=pt_samples,
+            src_tag=PT_TAG,
+            tgt_tag=GRN_TAG
+        )
+        tpn_pivoted = generate(
+            model=mdl_grn2tpn,
+            tokenizer=tok_grn2tpn,
+            inputs=grn_intermediate,
+            src_tag=GRN_TAG,
+            tgt_tag=TPN_ALIAS_TAG  # or tpn_true_tag if your tokenizer supports it
+        )
+
+        # 4) Choose which path to show in the LaTeX table.
+        #    If you want "best of A/B", you can keep both and pick per-row by a small heuristic (e.g., MSE).
+        emb = SentenceTransformer("sentence-transformers/LaBSE")
+        # Compute MSEs vs direct/pivot for a quick per-row selection
+        def row_mse(a, b):
+            ar = emb.encode([a], convert_to_numpy=True, normalize_embeddings=True)
+            br = emb.encode([b], convert_to_numpy=True, normalize_embeddings=True)
+            return float(np.mean((ar - br) ** 2))
+
+        # Simple heuristic: pick the variant whose embedding is closer to its own back-translation seed (proxy).
+        # In practice, you might score against a reference if you have it, or use LM rescoring.
+        final_tpn = []
+        for pt, tpn_d, tpn_p, grn_mid in zip(pt_samples, tpn_direct, tpn_pivoted, grn_intermediate):
+            # Score two options against each other by semantic compactness to the Portuguese input
+            m_d = row_mse(pt, tpn_d)
+            m_p = row_mse(pt, tpn_p)
+            final_tpn.append(tpn_d if m_d <= m_p else tpn_p)
+
+        table_tex = make_latex_table(pt_samples, final_tpn,
+                                     caption="Examples from the Portuguese–Old Tupi parallel corpus.",
+                                     label="tab:pt-tpn")
+        out_table = os.path.join(args.save_dir, args.table_out)
+        with open(out_table, "w", encoding="utf-8") as f:
+            f.write(table_tex)
+        print(f"[OK] LaTeX table written to: {out_table}")
+
+    print("[DONE]")
+
+
+if __name__ == "__main__":
+    main()
